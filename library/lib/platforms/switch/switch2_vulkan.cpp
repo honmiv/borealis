@@ -313,6 +313,7 @@ void Switch2VulkanContext::applyRefreshRate(bool force)
 
 void Switch2VulkanContext::wakeFrame()
 {
+    externalWritePending.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(wakeMutex);
     ++wakeGeneration;
     frameReady.notify_one();
@@ -560,15 +561,19 @@ void Switch2VulkanContext::begin()
     VkCommandBufferBeginInfo begin { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(command(), &begin), "begin commands");
-    // Native GetFrame waits for its producer before a frame is queued. The
-    // imported storage is written outside Vulkan; invalidate shader caches at
-    // execution time, outside the render pass, before any direct video reads.
-    VkMemoryBarrier externalWrites { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    externalWrites.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    externalWrites.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(command(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-        1, &externalWrites, 0, nullptr, 0, nullptr);
+    // Native GetFrame waits for its producer before a frame is queued. Only
+    // emit the external cache-invalidation barrier when a new frame arrived
+    // (or when a previous command buffer carrying it was discarded).
+    frameHasExternalBarrier = externalWritePending.exchange(false, std::memory_order_acq_rel);
+    if (frameHasExternalBarrier)
+    {
+        VkMemoryBarrier externalWrites { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        externalWrites.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        externalWrites.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(command(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+            1, &externalWrites, 0, nullptr, 0, nullptr);
+    }
     VkClearValue values[2] { };
     values[0].color.float32[3] = 1;
     values[1].depthStencil     = { 1, 0 };
@@ -606,7 +611,10 @@ void Switch2VulkanContext::end()
     if (!presentation.shouldPresent(videoDrawn, newVideoFrame, resizePending, now))
     {
         // Keep the acquired image and its signaled semaphore until a real submit.
-        // The next begin resets these unsubmitted commands only after its fence.
+        // The next begin resets these unsubmitted commands only after its fence,
+        // so preserve any pending external-write barrier for that submit.
+        if (frameHasExternalBarrier)
+            externalWritePending.store(true, std::memory_order_release);
         ++skipped;
         reportPresentation(now);
         std::unique_lock<std::mutex> lock(wakeMutex);
@@ -616,7 +624,7 @@ void Switch2VulkanContext::end()
         return;
     }
     auto& flight              = flights[frameIndex];
-    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     submit.waitSemaphoreCount   = 1;
     submit.pWaitSemaphores      = &flight.acquired;

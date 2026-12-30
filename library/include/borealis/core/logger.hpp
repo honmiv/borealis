@@ -132,6 +132,9 @@ class Logger
 
 #ifdef __MINGW32__
         fflush(logOut);
+#else
+        if (level == LogLevel::LOG_ERROR)
+            fflush(logOut);
 #endif
     }
 

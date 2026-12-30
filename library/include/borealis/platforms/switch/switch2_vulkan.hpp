@@ -96,6 +96,8 @@ class Switch2VulkanContext
     bool resizePending  = false;
     bool imageAcquired  = false;
     std::atomic<bool> dockedHighRefresh { false };
+    std::atomic<bool> externalWritePending { true };
+    bool frameHasExternalBarrier = false;
     bool highRefresh = false;
     bool videoDrawn = false, newVideoFrame = false, directVideo = false, texelVideo = false;
     uint32_t maxTexelElements = 0;
